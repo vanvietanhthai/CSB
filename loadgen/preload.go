@@ -22,7 +22,7 @@ func randomValue(size int) []byte {
 	if _, err := rand.Read(b); err != nil {
 		panic(err)
 	}
-	return b
+	return b 
 }
 
 // preload xoá dữ liệu cũ rồi nạp đủ cfg.Keyspace key trước khi đo.

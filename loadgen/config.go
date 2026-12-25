@@ -7,20 +7,22 @@ import (
 	"time"
 )
 
-// Config chứa mọi tham số của một lần chạy benchmark.
+// Config holds all parameters of one benchmark run.
+// JSON tags set the field names in summary.json; durations are stored in
+// nanoseconds (e.g. 30m = 1800000000000).
 type Config struct {
-	Addr        string        // địa chỉ Redis, ví dụ "10.0.0.5:6379"
-	Concurrency int           // số worker (goroutine) chạy song song
-	Duration    time.Duration // thời gian đo chính thức
-	Warmup      time.Duration // thời gian khởi động, KHÔNG tính vào kết quả
-	ReadRatio   float64       // tỉ lệ GET, 0.5 = 50% GET, 50% SET (workload W-Mixed)
-	ValueSize   int           // kích thước value (byte) khi SET
-	Keyspace    int           // số lượng key khác nhau
-	Label       string        // tên thí nghiệm, dùng đặt tên file kết quả
-	Run         int           // số thứ tự lần lặp lại (repetition)
-	OutDir      string        // thư mục chứa file kết quả
-	Raw         bool          // ghi file thô: một bản ghi cho TỪNG request
-	SampleRedis bool          // đo Redis bằng INFO mỗi giây (redis_info.go)
+	Addr        string        `json:"addr"`         // Redis address, e.g. "10.0.0.5:6379"
+	Concurrency int           `json:"concurrency"`  // number of workers (goroutines) running in parallel
+	Duration    time.Duration `json:"duration_ns"`  // length of the measurement phase
+	Warmup      time.Duration `json:"warmup_ns"`    // warmup phase, NOT counted in the results
+	ReadRatio   float64       `json:"read_ratio"`   // share of GETs, 0.5 = 50% GET, 50% SET (workload W-Mixed)
+	ValueSize   int           `json:"value_size"`   // value size in bytes for SET
+	Keyspace    int           `json:"keyspace"`     // number of distinct keys
+	Label       string        `json:"label"`        // experiment name, used in result file names
+	Run         int           `json:"run"`          // repetition number
+	OutDir      string        `json:"out_dir"`      // folder for the result files
+	Raw         bool          `json:"raw"`          // write a raw file: one record for EVERY request
+	SampleRedis bool          `json:"sample_redis"` // sample Redis with INFO every second (redis_info.go)
 }
 
 func parseFlags() Config {
@@ -35,13 +37,13 @@ func parseFlags() Config {
 	flag.StringVar(&c.Label, "label", "test", "experiment label, used in output file names")
 	flag.IntVar(&c.Run, "run", 1, "repetition number of this experiment")
 	flag.StringVar(&c.OutDir, "out", "results", "directory for result files")
-	flag.BoolVar(&c.Raw, "raw", true, "write every request to a binary raw file (13 bytes per request)")
+	flag.BoolVar(&c.Raw, "raw", true, "write every request to a binary raw file (17 bytes per request)")
 	flag.BoolVar(&c.SampleRedis, "sample-redis", true, "sample Redis INFO (CPU, memory, AOF) every second")
 	flag.Parse()
 	return c
 }
 
-// validate kiểm tra tham số hợp lệ trước khi chạy, tránh lãng phí thời gian VM.
+// validate rejects invalid parameters before any load is generated.
 func (c Config) validate() error {
 	if c.Concurrency < 1 {
 		return fmt.Errorf("concurrency must be >= 1")
@@ -52,8 +54,8 @@ func (c Config) validate() error {
 	if c.Warmup < 0 {
 		return fmt.Errorf("warmup must be >= 0")
 	}
-	// Warmup được tách ra theo từng giây (mỗi giây một dòng CSV),
-	// nên nó phải là số giây tròn, ví dụ 10s hoặc 1m, không được 1.5s.
+	// Warmup is split into seconds (one CSV row per second),
+	// so it must be a whole number of seconds, e.g. 10s or 1m, not 1.5s.
 	if c.Warmup%time.Second != 0 {
 		return fmt.Errorf("warmup must be a whole number of seconds")
 	}
@@ -72,8 +74,8 @@ func (c Config) validate() error {
 	return nil
 }
 
-// filePrefix trả về phần đầu chung cho tên các file kết quả,
-// ví dụ results/C2_c20_run1 → results/C2_c20_run1_per_second.csv
+// filePrefix returns the common start of all result file names,
+// e.g. results/C2_c20_run1 → results/C2_c20_run1_per_second.csv
 func (c Config) filePrefix() string {
 	return filepath.Join(c.OutDir, fmt.Sprintf("%s_run%d", c.Label, c.Run))
 }

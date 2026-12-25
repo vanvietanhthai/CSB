@@ -8,22 +8,22 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// newClient tạo kết nối tới Redis.
-// PoolSize = Concurrency: mỗi worker có sẵn một kết nối riêng,
-// để worker không phải xếp hàng chờ kết nối (nếu không, chính load generator
-// sẽ thành nút cổ chai, chứ không phải Redis).
+// newClient creates the Redis client.
+// PoolSize = Concurrency: every worker has its own connection ready,
+// so workers never queue for a connection (otherwise the load generator itself
+// would become the bottleneck, not Redis).
 func newClient(cfg Config) *redis.Client {
 	return redis.NewClient(&redis.Options{
 		Addr:         cfg.Addr,
 		PoolSize:     cfg.Concurrency,
-		MinIdleConns: cfg.Concurrency, // mở sẵn kết nối từ đầu, không mở dần trong lúc đo
+		MinIdleConns: cfg.Concurrency, // open all connections at the start, not during the measurement
 		DialTimeout:  5 * time.Second,
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 5 * time.Second,
 	})
 }
 
-// checkConnection gửi PING. Redis đang chạy thì trả về "PONG".
+// checkConnection sends PING. A running Redis answers "PONG".
 func checkConnection(ctx context.Context, rdb *redis.Client) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -35,9 +35,9 @@ func checkConnection(ctx context.Context, rdb *redis.Client) error {
 	return nil
 }
 
-// readPersistenceConfig hỏi Redis đang dùng cấu hình lưu đĩa nào (C1..C4),
-// để ghi lại cùng kết quả. Như vậy file kết quả tự chứng minh nó được đo
-// với cấu hình nào, không phụ thuộc vào trí nhớ của bạn.
+// readPersistenceConfig asks Redis which persistence config it uses (C1..C4),
+// so it is stored with the results and every result file documents the config
+// it was measured with.
 func readPersistenceConfig(ctx context.Context, rdb *redis.Client) (map[string]string, error) {
 	out := map[string]string{}
 	for _, key := range []string{"appendonly", "appendfsync", "save"} {

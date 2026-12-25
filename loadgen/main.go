@@ -1,5 +1,5 @@
-// Redis load generator cho môn Cloud Service Benchmarking (TU Berlin).
-// Thư viện dùng: github.com/redis/go-redis/v9 (Redis client chính thức cho Go).
+// Redis load generator for the Cloud Service Benchmarking course (TU Berlin).
+// Library used: github.com/redis/go-redis/v9 (the official Redis client for Go).
 package main
 
 import (
@@ -12,8 +12,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// main chỉ in lỗi và đặt exit code. Phần việc chính nằm trong run,
-// vì os.Exit bỏ qua mọi defer (ví dụ rdb.Close).
+// main only prints the error and sets the exit code. The real work is in run,
+// because os.Exit skips all defers (e.g. rdb.Close).
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -21,13 +21,18 @@ func main() {
 	}
 }
 
-// run thực hiện toàn bộ một lần chạy và trả về lỗi đầu tiên gặp phải.
+// run does one whole benchmark run and returns the first error it hits.
 func run() error {
 	cfg := parseFlags()
 	if err := cfg.validate(); err != nil {
 		return fmt.Errorf("invalid config: %w", err)
 	}
 	fmt.Printf("config: %+v\n", cfg)
+
+	// Check this first, before spending time on preload and the load phase.
+	if err := checkNoOldResults(cfg); err != nil {
+		return err
+	}
 
 	ctx := context.Background()
 	rdb := newClient(cfg)
@@ -48,7 +53,7 @@ func run() error {
 		return err
 	}
 
-	// File CSV theo từng giây, ví dụ results/C2_c20_run1_per_second.csv
+	// Per-second CSV file, e.g. results/C2_c20_run1_per_second.csv
 	if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
 		return fmt.Errorf("create output directory: %w", err)
 	}
@@ -59,7 +64,7 @@ func run() error {
 	}
 	defer csvFile.Close()
 
-	// File thô, ví dụ results/C2_c20_run1_raw.bin (tắt bằng -raw=false).
+	// Raw file, e.g. results/C2_c20_run1_raw.bin (turn off with -raw=false).
 	var rawFile *os.File
 	var rawPath string
 	if cfg.Raw {
@@ -71,9 +76,7 @@ func run() error {
 		defer rawFile.Close()
 	}
 
-	fmt.Printf("running %d workers: warmup %v (not measured), then measuring %v ...\n",
-		cfg.Concurrency, cfg.Warmup, cfg.Duration)
-	// File Redis INFO, ví dụ results/C2_c20_run1_redis_info.csv (tắt bằng -sample-redis=false).
+	// Redis INFO file, e.g. results/C2_c20_run1_redis_info.csv (turn off with -sample-redis=false).
 	var info io.Writer
 	var infoRdb *redis.Client
 	var infoPath string
@@ -91,8 +94,11 @@ func run() error {
 
 	var raw io.Writer
 	if rawFile != nil {
-		raw = rawFile // chỉ gán khi có file, để "không có file" thật sự là nil
+		raw = rawFile // only set when there is a file, so that "no file" is a real nil
 	}
+	fmt.Printf("running %d workers: warmup %v (not measured), then measuring %v ...\n",
+		cfg.Concurrency, cfg.Warmup, cfg.Duration)
+	start := time.Now() // roughly when runWorkers starts, only used for the summary
 	res, err := runWorkers(ctx, rdb, infoRdb, cfg, csvFile, raw, info)
 	if err != nil {
 		return err
@@ -102,24 +108,23 @@ func run() error {
 		fmt.Println("redis INFO samples written to", infoPath)
 	}
 	if rawFile != nil {
-		if err := rawFile.Sync(); err != nil { // đảm bảo dữ liệu đã nằm trên đĩa
+		if err := rawFile.Sync(); err != nil { // make sure the data is really on disk
 			return fmt.Errorf("sync %s: %w", rawPath, err)
 		}
 		fmt.Println("raw per-request results written to", rawPath)
 	}
 
-	// Tổng kết nhanh. p50/p95/p99 chính xác: chạy analyze.py trên file .bin.
-	m := res.Measured
-	ops := m.getOps + m.setOps
-	avgUs := 0.0
-	if ops > 0 {
-		avgUs = float64(m.latencySum) / float64(ops) / float64(time.Microsecond)
+	// Summary file, e.g. results/C2_c20_run1_summary.json
+	sum := newSummary(cfg, persist, start, res)
+	summaryPath := cfg.filePrefix() + "_summary.json"
+	if err := writeSummary(summaryPath, sum); err != nil {
+		return fmt.Errorf("write %s: %w", summaryPath, err)
 	}
-	fmt.Printf("warmup ops (discarded)=%d\n", res.WarmupOps)
+	fmt.Println("summary written to", summaryPath)
+
+	fmt.Printf("warmup ops (discarded)=%d\n", sum.WarmupOps)
 	fmt.Printf("ops=%d (GET=%d SET=%d) errors=%d misses=%d throughput=%.0f ops/s avg latency=%.1fµs\n",
-		ops, m.getOps, m.setOps, m.errors, m.misses,
-		float64(ops)/res.MeasuredTime.Seconds(), // chia cho thời gian đo, KHÔNG tính warmup
-		avgUs)
+		sum.Ops, sum.GetOps, sum.SetOps, sum.Errors, sum.Misses, sum.ThroughputOps, sum.AvgLatencyUs)
 	if rawFile != nil {
 		fmt.Printf("percentiles: python3 analyze.py %s\n", rawPath)
 	}

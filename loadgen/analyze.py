@@ -1,41 +1,41 @@
 #!/usr/bin/env python3
-"""Tính kết quả chính xác của MỘT lần chạy từ file thô .bin của load generator.
+"""Compute the exact results of ONE run from the load generator's raw .bin file.
 
-Cách dùng:   python3 analyze.py results/C2_c20_run1_raw.bin
-Cần:         numpy  (pip install numpy)
+Usage:      python3 analyze.py results/C2_c20_run1_raw.bin
+Requires:   numpy  (pip install numpy)
 
-File .bin: mỗi request 13 byte (xem raw.go):
-  offset_ns  int64   lúc request bắt đầu, tính từ đầu phần đo (âm = warmup)
-  latency_100ns uint32  latency, đơn vị 100 ns (0,1µs)
-  kind       uint8   0 SET ok, 1 GET hit, 2 GET miss, 3 SET lỗi, 4 GET lỗi
+.bin file: 17 bytes per request (see raw.go):
+  offset_ns  int64   when the request started, from the start of the measurement (negative = warmup)
+  latency_ns uint64  latency (ns), not rounded
+  kind       uint8   0 SET ok, 1 GET hit, 2 GET miss, 3 SET error, 4 GET error
 """
 import sys
 
 import numpy as np
 
-RECORD = np.dtype([("offset_ns", "<i8"), ("latency_100ns", "<u4"), ("kind", "u1")])
+RECORD = np.dtype([("offset_ns", "<i8"), ("latency_ns", "<u8"), ("kind", "u1")])
 SET_OK, GET_HIT, GET_MISS, SET_ERR, GET_ERR = 0, 1, 2, 3, 4
 
 
 def main(path):
-    # memmap: đọc file "theo nhu cầu" thay vì nạp hết vào RAM một lúc.
+    # memmap: read the file "on demand" instead of loading it all into RAM at once.
     data = np.memmap(path, dtype=RECORD, mode="r")
 
-    # Chỉ lấy các request BẮT ĐẦU trong phần đo (offset >= 0). Warmup bị bỏ.
+    # Keep only requests that STARTED in the measurement phase (offset >= 0). Warmup is dropped.
     measured = data[data["offset_ns"] >= 0]
     if len(measured) == 0:
         sys.exit("no measured requests in file")
     kind = measured["kind"]
-    lat_us = measured["latency_100ns"] / 10.0  # 100 ns → micro giây
+    lat_us = measured["latency_ns"] / 1000.0  # ns → microseconds
 
-    # Thời gian đo = từ 0 tới request cuối cùng kết thúc (gần đúng bằng -duration).
-    end_ns = (measured["offset_ns"] + measured["latency_100ns"].astype(np.int64) * 100).max()
+    # Measured time = from 0 until the last request finished (about equal to -duration).
+    end_ns = (measured["offset_ns"] + measured["latency_ns"].astype(np.int64)).max()
     seconds = end_ns / 1e9
 
     ok = (kind == SET_OK) | (kind == GET_HIT) | (kind == GET_MISS)
     errors = int(np.count_nonzero(~ok))
     print(f"file:        {path}")
-    print(f"warmup reqs: {len(data) - len(measured)} (bỏ qua)")
+    print(f"warmup reqs: {len(data) - len(measured)} (skipped)")
     print(f"measured:    {len(measured)} requests in {seconds:.1f} s")
     print(f"throughput:  {np.count_nonzero(ok) / seconds:.0f} ops/s")
     print(f"errors:      {errors}   GET misses: {int(np.count_nonzero(kind == GET_MISS))}")

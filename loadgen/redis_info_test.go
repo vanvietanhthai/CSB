@@ -2,7 +2,7 @@ package main
 
 import "testing"
 
-// TestParseInfo kiểm tra parseInfo đọc đúng các dòng "key:value" và bỏ qua dòng tiêu đề.
+// TestParseInfo checks that parseInfo reads "key:value" lines and skips header lines.
 func TestParseInfo(t *testing.T) {
 	text := "# CPU\r\nused_cpu_sys:1.50\r\nused_cpu_user:2.25\r\n\r\n# Memory\r\nused_memory:1048576\r\n"
 	m := parseInfo(text)
@@ -12,7 +12,7 @@ func TestParseInfo(t *testing.T) {
 	if num(m, "used_memory") != 1048576 {
 		t.Errorf("used_memory = %q", m["used_memory"])
 	}
-	if num(m, "aof_current_size") != 0 { // không có trường này → 0
+	if num(m, "aof_current_size") != 0 { // field is missing → 0
 		t.Errorf("missing field should be 0")
 	}
 	if _, ok := m["# CPU"]; ok {

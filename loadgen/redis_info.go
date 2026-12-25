@@ -12,28 +12,29 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// File này đo chính Redis (SUT) mỗi giây, bằng lệnh INFO.
-// Mục đích: khi thấy latency tăng ở một giây nào đó, ta xem được ở cùng giây đó
-// Redis đang bận gì (CPU, bộ nhớ, viết lại file AOF, fsync bị chậm...).
+// This file measures Redis itself (the SUT) every second, using the INFO command.
+// This allows latency changes to be correlated with Redis activity in the same
+// second (CPU, memory, AOF rewrite, delayed fsync...).
 //
-// Sampler dùng MỘT kết nối riêng (không lấy kết nối của worker),
-// và chỉ gửi 1 lệnh INFO mỗi giây, so với ~100.000 lệnh/giây của worker,
-// nên tải thêm lên Redis là không đáng kể. Có thể tắt bằng -sample-redis=false
-// để so sánh.
+// The sampler uses ONE separate connection (not a worker connection)
+// and sends only 1 INFO command per second. The workers together send thousands to
+// hundreds of thousands of commands per second, depending on the config and worker count,
+// so the extra load on Redis is negligible. It can be turned off with -sample-redis=false
+// for comparison.
 
-// infoHeader là dòng tiêu đề của file <prefix>_redis_info.csv.
+// infoHeader is the header row of the <prefix>_redis_info.csv file.
 var infoHeader = []string{
-	"t_s",               // thời điểm lấy mẫu, tính từ lúc bắt đầu chạy tải (giống CSV theo giây)
-	"phase",             // "warmup" hoặc "measure"
-	"redis_cpu_pct",     // % CPU Redis dùng trong giây vừa qua (100 = một lõi CPU chạy hết công suất)
-	"used_memory_mb",    // bộ nhớ Redis đang dùng cho dữ liệu
-	"redis_cmds_per_s",  // số lệnh Redis xử lý trong giây vừa qua (do Redis tự đếm)
-	"aof_size_mb",       // kích thước file AOF hiện tại (0 nếu AOF tắt, tức C1)
-	"aof_rewrite",       // 1 = Redis đang viết lại (thu gọn) file AOF
-	"aof_delayed_fsync", // tổng số lần fsync bị trễ (chỉ có ý nghĩa với everysec, C3)
+	"t_s",               // sample time, from the start of the load phase (same as the per-second CSV)
+	"phase",             // "warmup" or "measure"
+	"redis_cpu_pct",     // % CPU Redis used in the last second (100 = one CPU core fully busy)
+	"used_memory_mb",    // memory Redis uses for data
+	"redis_cmds_per_s",  // commands Redis processed in the last second (counted by Redis itself)
+	"aof_size_mb",       // current AOF file size (0 if AOF is off, i.e. C1)
+	"aof_rewrite",       // 1 = Redis is rewriting (compacting) the AOF file
+	"aof_delayed_fsync", // total number of delayed fsyncs (only meaningful for everysec, C3)
 }
 
-// newInfoClient tạo kết nối riêng cho sampler: chỉ 1 kết nối là đủ.
+// newInfoClient creates the separate client for the sampler: 1 connection is enough.
 func newInfoClient(cfg Config) *redis.Client {
 	return redis.NewClient(&redis.Options{
 		Addr:        cfg.Addr,
@@ -43,12 +44,12 @@ func newInfoClient(cfg Config) *redis.Client {
 	})
 }
 
-// parseInfo đổi chữ mà INFO trả về thành một map.
-// INFO trả về các dòng dạng "used_memory:1234567", và các dòng tiêu đề "# Memory".
+// parseInfo turns the text returned by INFO into a map.
+// INFO returns lines like "used_memory:1234567" and header lines like "# Memory".
 func parseInfo(text string) map[string]string {
 	m := map[string]string{}
 	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line) // bỏ "\r" ở cuối dòng
+		line = strings.TrimSpace(line) // remove the "\r" at the end of the line
 		key, val, ok := strings.Cut(line, ":")
 		if ok && !strings.HasPrefix(line, "#") {
 			m[key] = val
@@ -57,7 +58,7 @@ func parseInfo(text string) map[string]string {
 	return m
 }
 
-// num đọc một trường số. Trường không có (ví dụ aof_current_size khi AOF tắt) thì là 0.
+// num reads a number field. A missing field (e.g. aof_current_size when AOF is off) is 0.
 func num(m map[string]string, key string) float64 {
 	v, err := strconv.ParseFloat(m[key], 64)
 	if err != nil {
@@ -66,21 +67,21 @@ func num(m map[string]string, key string) float64 {
 	return v
 }
 
-// sampleRedis chạy trong một goroutine riêng. Mỗi giây nó gửi INFO,
-// so sánh với lần trước, và ghi một dòng CSV. Nó dừng khi channel done bị đóng.
+// sampleRedis runs in its own goroutine. Every second it sends INFO,
+// compares with the previous sample, and writes one CSV row. It stops when the done channel is closed.
 //
-// Hai cột được tính bằng "hiệu" giữa hai lần đo liên tiếp:
-//   - CPU: Redis báo tổng số giây CPU đã dùng từ lúc khởi động
-//     (used_cpu_sys + used_cpu_user). Lấy hiệu chia cho thời gian giữa 2 lần đo → % CPU.
-//   - Số lệnh: Redis báo tổng số lệnh từ lúc khởi động (total_commands_processed).
-//     Lấy hiệu chia thời gian → số lệnh mỗi giây.
+// Two columns are computed from the "difference" between two samples in a row:
+//   - CPU: Redis reports the total CPU seconds used since it started
+//     (used_cpu_sys + used_cpu_user). Difference divided by the time between samples → % CPU.
+//   - Commands: Redis reports the total commands since it started (total_commands_processed).
+//     Difference divided by the time → commands per second.
 func sampleRedis(out io.Writer, rdb *redis.Client, start, measureStart time.Time, done <-chan struct{}) error {
 	w := csv.NewWriter(out)
 	if err := w.Write(infoHeader); err != nil {
 		return err
 	}
 
-	// read gửi INFO, chờ tối đa 2 giây.
+	// read sends INFO and waits at most 2 seconds.
 	read := func() (map[string]string, time.Time, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -88,7 +89,7 @@ func sampleRedis(out io.Writer, rdb *redis.Client, start, measureStart time.Time
 		return parseInfo(text), time.Now(), err
 	}
 
-	// Lần đo đầu tiên chỉ làm "mốc" để tính hiệu, không ghi ra file.
+	// The first sample is only a "baseline" for the difference; it is not written.
 	prev, prevTime, err := read()
 	if err != nil {
 		return fmt.Errorf("INFO: %w", err)
@@ -105,7 +106,7 @@ func sampleRedis(out io.Writer, rdb *redis.Client, start, measureStart time.Time
 
 		cur, now, err := read()
 		if err != nil {
-			// Một lần INFO lỗi thì bỏ qua giây đó, không dừng cả lần chạy.
+			// If one INFO fails, skip that second instead of stopping the whole run.
 			fmt.Println("warning: INFO failed:", err)
 			continue
 		}
@@ -115,8 +116,8 @@ func sampleRedis(out io.Writer, rdb *redis.Client, start, measureStart time.Time
 			(num(prev, "used_cpu_sys") + num(prev, "used_cpu_user"))
 		cmds := num(cur, "total_commands_processed") - num(prev, "total_commands_processed")
 
-		// Giống CSV theo giây: một dòng mô tả khoảng [prevTime, now].
-		// Khoảng đó BẮT ĐẦU trước measureStart thì thuộc warmup.
+		// Same as the per-second CSV: one row describes the interval [prevTime, now].
+		// If that interval STARTS before measureStart, it belongs to the warmup.
 		phase := "measure"
 		if prevTime.Before(measureStart) {
 			phase = "warmup"
@@ -135,7 +136,7 @@ func sampleRedis(out io.Writer, rdb *redis.Client, start, measureStart time.Time
 		if err := w.Write(row); err != nil {
 			return err
 		}
-		w.Flush() // ghi ngay, giống CSV theo giây
+		w.Flush() // write it now, same as the per-second CSV
 		if err := w.Error(); err != nil {
 			return err
 		}

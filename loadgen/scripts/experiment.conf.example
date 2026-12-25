@@ -1,0 +1,41 @@
+# Config for run_experiments.sh.
+# Copy this file to experiment.conf and adjust the values:
+#   cp experiment.conf.example experiment.conf
+# Lines starting with # are comments.
+
+# ---- Redis machine (SUT) ----
+# Redis address the load generator connects to (internal IP of the Redis machine).
+REDIS_HOST=10.0.0.2
+REDIS_PORT=6379
+# How to SSH into the Redis machine to restart Redis and run vmstat/iostat.
+# Example: andy@10.0.0.2   (needs an SSH key, no password prompt)
+# Set "local" if Redis runs on this same machine (for testing only).
+REDIS_SSH=andy@10.0.0.2
+# Redis data folder on the Redis machine (the AOF files live here).
+# The script WIPES this folder before every run, so its path must contain "redis-bench".
+REDIS_DATA_DIR=/var/lib/redis-bench/data
+# Folder for the log and temporary vmstat/iostat files on the Redis machine.
+REDIS_WORK_DIR=/var/lib/redis-bench/work
+# redis-server and redis-cli commands on the Redis machine.
+REDIS_SERVER=redis-server
+REDIS_CLI=redis-cli
+
+# ---- Load generator ----
+LOADGEN=./loadgen-linux-amd64
+# Results folder on the load generator machine.
+OUT_DIR=results
+
+# ---- Experiment ----
+# Measurement time of each run.
+DURATION=30m
+# Warmup before the measurement (not included in DURATION).
+WARMUP=60s
+CONFIGS="C1 C2 C3 C4"
+CONCURRENCY="1 20 100"
+REPETITIONS=3
+# The run order is shuffled in each round. Same SEED = same order.
+SEED=42
+# Pause in seconds between two runs.
+PAUSE_BETWEEN=30
+# Stop if the load generator disk has less than this many GB free.
+MIN_FREE_GB=10

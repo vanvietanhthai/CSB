@@ -6,12 +6,12 @@ import (
 	"time"
 )
 
-// TestRawRecord kiểm tra một bản ghi được viết đúng 13 byte, đúng thứ tự và làm tròn đúng.
+// TestRawRecord checks that a record is exactly 17 bytes, in the right order, not rounded.
 func TestRawRecord(t *testing.T) {
 	out := make(chan []byte, 1)
 	r := newRawRecorder(out)
 	r.add(-1500*time.Millisecond, 130214*time.Nanosecond, kindGetHit)
-	r.add(5*time.Second, 6*time.Second, kindSetOK) // SET rất chậm: không được tràn
+	r.add(5*time.Second, 6*time.Second, kindSetOK) // very slow SET: still stored correctly
 	r.flush()
 	b := <-out
 	if len(b) != 2*recordSize {
@@ -20,13 +20,17 @@ func TestRawRecord(t *testing.T) {
 	if got := int64(binary.LittleEndian.Uint64(b[0:8])); got != -1_500_000_000 {
 		t.Errorf("offset = %d", got)
 	}
-	if got := binary.LittleEndian.Uint32(b[8:12]); got != 1302 { // 130.214 ns → 1302 × 100 ns
-		t.Errorf("latency = %d, want 1302", got)
+	if got := binary.LittleEndian.Uint64(b[8:16]); got != 130214 { // exact to the nanosecond
+		t.Errorf("latency = %d, want 130214", got)
 	}
-	if b[12] != kindGetHit {
-		t.Errorf("kind = %d", b[12])
+	if b[16] != kindGetHit {
+		t.Errorf("kind = %d", b[16])
 	}
-	if got := binary.LittleEndian.Uint32(b[13+8 : 13+12]); got != 60_000_000 { // 6 s
-		t.Errorf("latency = %d, want 60000000", got)
+	second := b[recordSize:]
+	if got := binary.LittleEndian.Uint64(second[8:16]); got != 6_000_000_000 { // 6 s
+		t.Errorf("latency = %d, want 6000000000", got)
+	}
+	if second[16] != kindSetOK {
+		t.Errorf("kind = %d", second[16])
 	}
 }

@@ -12,47 +12,47 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// runWorkers chạy cfg.Concurrency worker song song, rồi trả về kết quả tổng.
+// runWorkers runs cfg.Concurrency workers in parallel and returns the total result.
 //
-// Dòng thời gian của một lần chạy:
+// Timeline of one run:
 //
 //	|---- warmup ----|---------------- duration ----------------|
 //	start        measureStart                                 stop
-//	   tải đã chạy,       tải vẫn y như vậy, và BÂY GIỜ
-//	   nhưng KHÔNG tính   mới tính vào kết quả
+//	   load is running,   same load, and only NOW
+//	   but NOT counted    it counts in the results
 //
-// Tải chạy liên tục, không dừng giữa warmup và phần đo, để Redis không
-// "nghỉ" ở ranh giới.
+// The load runs without a break between warmup and measurement, so Redis
+// does not "rest" at the boundary.
 //
-// Sau mỗi request, worker ghi vào 2 chỗ:
-//   - bảng đếm của mình (liveCounts, stats.go): collector mỗi giây lấy số ra,
-//     ghi một dòng CSV vào perSecond để xem nhanh;
-//   - cuốn sổ thô của mình (rawRecorder, raw.go), nếu raw khác nil: ghi đủ
-//     từng request. Sổ đầy thì vào hàng đợi (channel), một writer goroutine ghi xuống file .bin.
+// After each request, a worker writes to 2 places:
+//   - its counter table (liveCounts, stats.go): every second the collector takes
+//     the numbers and writes one CSV row to perSecond;
+//   - its raw record buffer (rawRecorder, raw.go), if raw is not nil: records every
+//     single request. Full packages go into a queue (channel), and one writer goroutine writes them to the .bin file.
 //
-// Nếu info khác nil, một goroutine nữa (sampleRedis, redis_info.go) hỏi Redis
-// bằng INFO mỗi giây và ghi vào info, dùng cùng mốc start/measureStart với CSV theo giây.
+// If info is not nil, one more goroutine (sampleRedis, redis_info.go) asks Redis
+// with INFO every second and writes to info, using the same start/measureStart as the per-second CSV.
 func runWorkers(ctx context.Context, rdb, infoRdb *redis.Client, cfg Config, perSecond, raw, info io.Writer) (*Result, error) {
 	start := time.Now()
 	measureStart := start.Add(cfg.Warmup)
 
-	// stopCtx tự "hết hạn" sau warmup + duration. Worker kiểm tra nó TRƯỚC mỗi lệnh.
-	// Lệnh thì dùng ctx gốc, để lệnh đang chạy dở lúc hết giờ vẫn hoàn thành
-	// bình thường, thay vì bị huỷ giữa chừng và bị tính nhầm là lỗi.
+	// stopCtx "expires" by itself after warmup + duration. Workers check it BEFORE each command.
+	// The commands themselves use the original ctx, so a command still running when time is up
+	// finishes normally, instead of being cancelled halfway and wrongly counted as an error.
 	stopCtx, cancel := context.WithTimeout(ctx, cfg.Warmup+cfg.Duration)
 	defer cancel()
 
-	value := randomValue(cfg.ValueSize) // chỉ đọc, nên dùng chung an toàn
+	value := randomValue(cfg.ValueSize) // read-only, so it is safe to share
 
-	// Mỗi worker một bảng đếm riêng.
+	// One counter table per worker.
 	lives := make([]*liveCounts, cfg.Concurrency)
 	for i := range lives {
 		lives[i] = new(liveCounts)
 	}
 
-	// Khởi động collector trước, để nó bắt đầu đếm giây cùng lúc với worker.
-	// done là một channel dùng làm "tín hiệu": đóng nó lại nghĩa là "worker đã dừng hết".
-	// resultCh là channel để collector gửi kết quả tổng (hoặc lỗi) về khi kết thúc.
+	// Start the collector first, so it starts counting seconds together with the workers.
+	// done is a channel used as a "signal": closing it means "all workers have stopped".
+	// resultCh is the channel the collector uses to send back the total (or an error) at the end.
 	type collectorOutput struct {
 		res *Result
 		err error
@@ -64,14 +64,14 @@ func runWorkers(ctx context.Context, rdb, infoRdb *redis.Client, cfg Config, per
 		resultCh <- collectorOutput{res, err}
 	}()
 
-	// Sampler Redis INFO (nếu bật). Nó dừng khi done bị đóng, giống collector.
+	// Redis INFO sampler (if turned on). It stops when done is closed, like the collector.
 	infoErrCh := make(chan error, 1)
 	if info != nil {
 		go func() { infoErrCh <- sampleRedis(info, infoRdb, start, measureStart, done) }()
 	}
 
-	// Hàng đợi gói thô. Sức chứa 256 gói (~13 MB) để worker gần như không
-	// bao giờ phải chờ, kể cả khi ổ đĩa thỉnh thoảng chậm một chút.
+	// Queue of raw packages. It holds 256 packages (~18 MB), so workers almost never
+	// have to wait, even when the disk is a bit slow now and then.
 	var rawQueue chan []byte
 	rawErrCh := make(chan error, 1)
 	if raw != nil {
@@ -81,7 +81,7 @@ func runWorkers(ctx context.Context, rdb, infoRdb *redis.Client, cfg Config, per
 
 	var wg sync.WaitGroup
 	for _, live := range lives {
-		var rec *rawRecorder // nil = không ghi file thô
+		var rec *rawRecorder // nil = no raw file
 		if rawQueue != nil {
 			rec = newRawRecorder(rawQueue)
 		}
@@ -91,10 +91,10 @@ func runWorkers(ctx context.Context, rdb, infoRdb *redis.Client, cfg Config, per
 			worker(ctx, stopCtx, rdb, cfg, value, measureStart, live, rec)
 		}()
 	}
-	wg.Wait() // chờ tất cả worker dừng hẳn (mỗi worker đã gửi nốt gói cuối)
+	wg.Wait() // wait until all workers have stopped (each has sent its last package)
 
-	close(done)       // báo cho collector: worker đã dừng hết
-	out := <-resultCh // chờ collector xử lý giây cuối và gửi kết quả tổng về
+	close(done)       // tell the collector: all workers have stopped
+	out := <-resultCh // wait for the collector to handle the last second and send the total
 
 	if info != nil {
 		if err := <-infoErrCh; err != nil && out.err == nil {
@@ -103,7 +103,7 @@ func runWorkers(ctx context.Context, rdb, infoRdb *redis.Client, cfg Config, per
 	}
 
 	if rawQueue != nil {
-		close(rawQueue) // không còn gói nào nữa
+		close(rawQueue) // no more packages
 		if err := <-rawErrCh; err != nil && out.err == nil {
 			out.err = fmt.Errorf("write raw file: %w", err)
 		}
@@ -111,15 +111,15 @@ func runWorkers(ctx context.Context, rdb, infoRdb *redis.Client, cfg Config, per
 	return out.res, out.err
 }
 
-// worker là một client closed-loop: gửi một lệnh, chờ trả lời, gửi lệnh tiếp,
-// cho tới khi stopCtx hết hạn. Sau mỗi lệnh, nó cộng vào bảng đếm (live),
-// và nếu rec khác nil thì ghi thêm request đó vào file thô.
-// Warmup hay không là việc của collector (và của phân tích sau, nhờ offset âm).
+// worker is a closed-loop client: send one command, wait for the answer, send the next,
+// until stopCtx expires. After each command it adds to its counter table (live),
+// and if rec is not nil it also writes that request to the raw file.
+// Deciding warmup or not is the collector's job (and the later analysis's, via the negative offset).
 func worker(ctx, stopCtx context.Context, rdb *redis.Client, cfg Config, value []byte,
 	measureStart time.Time, live *liveCounts, rec *rawRecorder) {
 	for stopCtx.Err() == nil {
-		key := keyName(rand.IntN(cfg.Keyspace)) // chọn key ngẫu nhiên đều (uniform)
-		isGet := rand.Float64() < cfg.ReadRatio // tung đồng xu theo read-ratio
+		key := keyName(rand.IntN(cfg.Keyspace)) // pick a key uniformly at random
+		isGet := rand.Float64() < cfg.ReadRatio // flip a coin weighted by read-ratio
 
 		start := time.Now()
 		var err error
@@ -134,7 +134,7 @@ func worker(ctx, stopCtx context.Context, rdb *redis.Client, cfg Config, value [
 		if rec != nil {
 			miss := errors.Is(err, redis.Nil)
 			if miss {
-				err = nil // miss không phải lỗi
+				err = nil // a miss is not an error
 			}
 			rec.add(start.Sub(measureStart), latency, rawKind(isGet, miss, err))
 		}
